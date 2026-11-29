@@ -1,0 +1,189 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all paths unless explicitly granted below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'abduljembe@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidRelease(data) {
+      return data.keys().hasAll([
+        'version', 'buildNumber', 'channel', 'title', 'summary', 'changelog',
+        'apkSource', 'apkFileName', 'apkDownloadUrl', 'apkFileId', 'apkSizeBytes',
+        'sha256', 'minAndroid', 'isLatest', 'authorUid', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'version', 'buildNumber', 'channel', 'title', 'summary', 'changelog',
+        'apkSource', 'apkFileName', 'apkDownloadUrl', 'apkFileId', 'apkSizeBytes',
+        'sha256', 'minAndroid', 'isLatest', 'authorUid', 'createdAt', 'updatedAt'
+      ]) &&
+      data.version is string && data.version.size() >= 1 && data.version.size() <= 32 &&
+      data.version.matches('^[a-zA-Z0-9._\\-]+$') &&
+      data.buildNumber is number && data.buildNumber >= 1 && data.buildNumber <= 999999999 &&
+      data.channel in ['stable', 'beta', 'alpha'] &&
+      data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+      data.summary is string && data.summary.size() >= 4 && data.summary.size() <= 400 &&
+      data.changelog is list && data.changelog.size() >= 1 && data.changelog.size() <= 25 &&
+      data.changelog[0] is string && data.changelog[0].size() >= 1 && data.changelog[0].size() <= 280 &&
+      data.apkSource in ['uploaded', 'external'] &&
+      data.apkFileName is string && data.apkFileName.size() >= 1 && data.apkFileName.size() <= 140 &&
+      data.apkDownloadUrl is string && data.apkDownloadUrl.size() >= 1 && data.apkDownloadUrl.size() <= 500 &&
+      data.apkFileId is string && data.apkFileId.size() <= 128 &&
+      data.apkSizeBytes is number && data.apkSizeBytes >= 0 && data.apkSizeBytes <= 1073741824 &&
+      data.sha256 is string && data.sha256.size() <= 128 &&
+      data.minAndroid is string && data.minAndroid.size() >= 1 && data.minAndroid.size() <= 40 &&
+      data.isLatest is bool &&
+      data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidFeedback(data) {
+      return data.keys().hasAll([
+        'authorUid', 'authorName', 'category', 'releaseVersion', 'message', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'authorUid', 'authorName', 'category', 'releaseVersion', 'message', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+      data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+      data.category in ['bug', 'feature', 'general'] &&
+      data.releaseVersion is string && data.releaseVersion.size() >= 1 && data.releaseVersion.size() <= 32 &&
+      data.message is string && data.message.size() >= 5 && data.message.size() <= 800 &&
+      data.status in ['open', 'planned', 'resolved'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMember(data) {
+      return data.keys().hasAll(['role', 'addedBy', 'createdAt']) &&
+      data.keys().hasOnly(['role', 'addedBy', 'createdAt']) &&
+      data.role == 'admin' &&
+      data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+      data.createdAt is timestamp;
+    }
+
+    // --- Collection: test/connection (SDK connectivity check) ---
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // --- Collection: releases (Publicly readable app updates & APK catalog, Admin-managed) ---
+    match /releases/{releaseId} {
+      allow get: if isValidId(releaseId);
+      allow list: if resource.data.channel in ['stable', 'beta', 'alpha'];
+
+      allow create: if isVerifiedUser() &&
+        isValidId(releaseId) &&
+        isValidRelease(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(releaseId) &&
+        isValidRelease(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'buildNumber', 'channel', 'title', 'summary', 'changelog',
+          'apkSource', 'apkFileName', 'apkDownloadUrl', 'apkFileId', 'apkSizeBytes',
+          'sha256', 'minAndroid', 'isLatest', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(releaseId) && isAdmin();
+    }
+
+    // --- Collection: feedback (Authenticated user reports & admin triage) ---
+    match /feedback/{reportId} {
+      allow get: if isValidId(reportId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().authorUid == request.auth.uid)
+      );
+
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && resource.data.authorUid == request.auth.uid
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidFeedback(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidFeedback(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (existing().authorUid == request.auth.uid &&
+           existing().status == 'open' &&
+           incoming().status == 'open' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['category', 'releaseVersion', 'message', 'updatedAt']))
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(reportId) && (
+        isAdmin() ||
+        (existing().authorUid == request.auth.uid)
+      );
+    }
+
+    // --- Collection: admins (Managed strictly by bootstrapped owner) ---
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (
+        isBootstrappedAdmin() ||
+        (isSignedIn() && uid == request.auth.uid)
+      );
+      allow list: if false;
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(uid) &&
+        isValidAdminMember(incoming()) &&
+        incoming().addedBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(uid);
+    }
+  }
+}
