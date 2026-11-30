@@ -11,6 +11,22 @@ interface ApkDownloadButtonProps {
 
 const DOWNLOAD_CHUNK_BYTES = 1024 * 1024; // 1 MB chunks to avoid proxy truncation
 
+function normalizeExternalDownloadUrl(rawUrl: string): string {
+  const url = rawUrl.trim();
+  const driveFileMatch = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/.exec(url);
+  if (driveFileMatch) {
+    return `https://drive.usercontent.google.com/download?id=${driveFileMatch[1]}&export=download&confirm=t`;
+  }
+  const driveIdMatch = /drive\.google\.com\/(?:open|uc)\?.*[?&]?id=([a-zA-Z0-9_-]+)/.exec(url);
+  if (driveIdMatch) {
+    return `https://drive.usercontent.google.com/download?id=${driveIdMatch[1]}&export=download&confirm=t`;
+  }
+  if (url.includes('dropbox.com/') && url.includes('dl=0')) {
+    return url.replace('dl=0', 'dl=1');
+  }
+  return url;
+}
+
 export function ApkDownloadButton({
   release,
   label = 'Download APK',
@@ -22,9 +38,10 @@ export function ApkDownloadButton({
   const [error, setError] = useState<string | null>(null);
 
   if (release.apkSource === 'external') {
+    const targetUrl = normalizeExternalDownloadUrl(release.apkDownloadUrl);
     return (
       <a
-        href={release.apkDownloadUrl}
+        href={targetUrl}
         download={release.apkFileName}
         target="_blank"
         rel="noopener noreferrer"
@@ -63,7 +80,10 @@ export function ApkDownloadButton({
         const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
         if (!response.ok && response.status !== 206) {
           let detail = `Download failed (HTTP ${response.status}).`;
-          if (contentType.includes('application/json')) {
+          if (response.status === 404) {
+            detail =
+              'This temporary server APK expired or is not on this server instance. Edit this release in Release Studio to attach a permanent Google Drive or GitHub Releases link.';
+          } else if (contentType.includes('application/json')) {
             const parsed = (await response.json()) as { error?: string };
             if (parsed.error) detail = parsed.error;
           }

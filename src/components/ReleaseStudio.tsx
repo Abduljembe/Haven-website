@@ -71,7 +71,7 @@ export function ReleaseStudio({
   const [minAndroid, setMinAndroid] = useState('Android 10+');
   const [isLatest, setIsLatest] = useState(true);
 
-  const [apkSource, setApkSource] = useState<ApkSource>('uploaded');
+  const [apkSource, setApkSource] = useState<ApkSource>('external');
   const [uploadedApk, setUploadedApk] = useState<UploadResult | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadingApk, setUploadingApk] = useState(false);
@@ -147,7 +147,7 @@ export function ReleaseStudio({
     setChangelogText('');
     setMinAndroid('Android 10+');
     setIsLatest(true);
-    setApkSource('uploaded');
+    setApkSource('external');
     setUploadedApk(null);
     setUploadProgress(null);
     setExternalUrl('');
@@ -327,7 +327,21 @@ export function ReleaseStudio({
       finalSizeBytes = uploadedApk.sizeBytes;
       finalSha256 = uploadedApk.sha256.slice(0, 128);
     } else {
-      const cleanUrl = externalUrl.trim();
+      let cleanUrl = externalUrl.trim();
+      const driveFileMatch = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/.exec(cleanUrl);
+      if (driveFileMatch) {
+        cleanUrl = `https://drive.usercontent.google.com/download?id=${driveFileMatch[1]}&export=download&confirm=t`;
+      } else {
+        const driveIdMatch = /drive\.google\.com\/(?:open|uc)\?.*[?&]?id=([a-zA-Z0-9_-]+)/.exec(
+          cleanUrl,
+        );
+        if (driveIdMatch) {
+          cleanUrl = `https://drive.usercontent.google.com/download?id=${driveIdMatch[1]}&export=download&confirm=t`;
+        } else if (cleanUrl.includes('dropbox.com/') && cleanUrl.includes('dl=0')) {
+          cleanUrl = cleanUrl.replace('dl=0', 'dl=1');
+        }
+      }
+
       if (!/^https?:\/\/.+/.test(cleanUrl)) {
         setFormError('Enter a valid https:// download URL for the external APK.');
         return;
@@ -578,18 +592,6 @@ export function ReleaseStudio({
                 <div className="flex items-center gap-1 p-1 bg-[#07090F] border border-white/10 rounded-lg">
                   <button
                     type="button"
-                    onClick={() => setApkSource('uploaded')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                      apkSource === 'uploaded'
-                        ? 'bg-sky-400 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <UploadCloud className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Upload .apk file</span>
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => setApkSource('external')}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       apkSource === 'external'
@@ -598,7 +600,19 @@ export function ReleaseStudio({
                     }`}
                   >
                     <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>External APK link</span>
+                    <span>Permanent APK link (Recommended)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setApkSource('uploaded')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      apkSource === 'uploaded'
+                        ? 'bg-sky-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Temporary server upload</span>
                   </button>
                 </div>
               </div>
@@ -625,10 +639,12 @@ export function ReleaseStudio({
                         ) : (
                           <>
                             <p className="text-sm font-medium text-slate-200">
-                              Select your compiled Haven .apk file
+                              Select your compiled Haven .apk file (up to 500 MB)
                             </p>
-                            <p className="mt-1 text-xs text-slate-400">
-                              Up to 350 MB. SHA-256 checksum is computed automatically upon upload.
+                            <p className="mt-1 text-xs text-amber-200/80 leading-relaxed">
+                              Temporary server storage resets when the container restarts and does
+                              not transfer to the Shared App URL. For public sharing, use Permanent
+                              APK link.
                             </p>
                           </>
                         )}
@@ -669,15 +685,19 @@ export function ReleaseStudio({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-white/10 bg-[#0B0F19] p-6">
                   <div className="md:col-span-2">
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Direct APK Download URL
+                      Direct APK Download URL (GitHub Releases, Google Drive, or Dropbox)
                     </label>
                     <input
                       type="url"
                       value={externalUrl}
                       onChange={(e) => setExternalUrl(e.target.value)}
-                      placeholder="https://github.com/your-org/haven/releases/download/v2.5.0/haven-2.5.0.apk"
+                      placeholder="https://drive.google.com/file/d/.../view?usp=sharing or https://github.com/.../haven.apk"
                       className="w-full px-3.5 py-2.5 text-sm bg-[#111726] border border-white/10 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
                     />
+                    <p className="mt-1.5 text-xs text-slate-400">
+                      Google Drive share links (&quot;Anyone with the link&quot;) and Dropbox links
+                      are automatically converted to direct downloads when you save.
+                    </p>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">
