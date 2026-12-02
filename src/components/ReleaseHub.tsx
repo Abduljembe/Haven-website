@@ -220,24 +220,42 @@ export function ReleaseHub({
                   />
 
                   {isAdmin ? (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onEditRelease(latestRelease)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Edit</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingId === latestRelease.id}
-                        onClick={() => handleDelete(latestRelease)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-200 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/20 rounded-lg transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>{deletingId === latestRelease.id ? 'Deleting...' : 'Delete'}</span>
-                      </button>
+                    <div className="space-y-2">
+                      {latestRelease.apkSource === 'uploaded' &&
+                      !latestRelease.apkFileId.startsWith('apk_') ? (
+                        <p className="text-xs text-amber-300 leading-relaxed">
+                          Older temporary upload detected. Click Edit below and re-upload your .apk
+                          once so it never expires.
+                        </p>
+                      ) : null}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onEditRelease(latestRelease)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            {latestRelease.apkSource === 'uploaded' &&
+                            !latestRelease.apkFileId.startsWith('apk_')
+                              ? 'Re-upload APK'
+                              : 'Edit'}
+                          </span>
+                        </button>
+                        {latestRelease.authorUid ? (
+                          <button
+                            type="button"
+                            disabled={deletingId === latestRelease.id}
+                            onClick={() => handleDelete(latestRelease)}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-200 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/20 rounded-lg transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {deletingId === latestRelease.id ? 'Deleting...' : 'Delete'}
+                            </span>
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                   ) : null}
                 </div>
@@ -358,15 +376,17 @@ export function ReleaseHub({
                               >
                                 <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                               </button>
-                              <button
-                                type="button"
-                                disabled={deletingId === release.id}
-                                onClick={() => handleDelete(release)}
-                                aria-label={`Delete release ${release.version}`}
-                                className="p-2 text-rose-300 hover:text-rose-200 bg-[#111726] border border-white/10 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
+                              {release.authorUid ? (
+                                <button
+                                  type="button"
+                                  disabled={deletingId === release.id}
+                                  onClick={() => handleDelete(release)}
+                                  aria-label={`Delete release ${release.version}`}
+                                  className="p-2 text-rose-300 hover:text-rose-200 bg-[#111726] border border-white/10 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              ) : null}
                             </>
                           ) : null}
                         </div>

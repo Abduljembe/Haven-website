@@ -72,6 +72,30 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidApkFile(data) {
+      return data.keys().hasAll([
+        'fileName', 'sizeBytes', 'totalParts', 'sha256', 'authorUid', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'fileName', 'sizeBytes', 'totalParts', 'sha256', 'authorUid', 'createdAt'
+      ]) &&
+      data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 140 &&
+      data.sizeBytes is number && data.sizeBytes >= 1 && data.sizeBytes <= 524288000 &&
+      data.totalParts is number && data.totalParts >= 1 && data.totalParts <= 1100 &&
+      data.sha256 is string && data.sha256.size() >= 1 && data.sha256.size() <= 128 &&
+      data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidApkPart(data) {
+      return data.keys().hasAll(['index', 'data', 'authorUid', 'createdAt']) &&
+      data.keys().hasOnly(['index', 'data', 'authorUid', 'createdAt']) &&
+      data.index is number && data.index >= 0 && data.index < 1100 &&
+      data.data is bytes && data.data.size() >= 1 && data.data.size() <= 800000 &&
+      data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+      data.createdAt is timestamp;
+    }
+
     function isValidFeedback(data) {
       return data.keys().hasAll([
         'authorUid', 'authorName', 'category', 'releaseVersion', 'message', 'status', 'createdAt', 'updatedAt'
@@ -130,6 +154,39 @@ service cloud.firestore {
         ]);
 
       allow delete: if isVerifiedUser() && isValidId(releaseId) && isAdmin();
+    }
+
+    // --- Collection: apkFiles (Persistent binary APK chunks for cross-instance downloads) ---
+    match /apkFiles/{apkId} {
+      allow get: if isValidId(apkId);
+      allow list: if resource.data.totalParts >= 1;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(apkId) &&
+        isValidApkFile(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(apkId) && isAdmin();
+
+      match /parts/{partId} {
+        allow get: if isValidId(apkId) && isValidId(partId);
+        allow list: if resource.data.index >= 0;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(apkId) &&
+          isValidId(partId) &&
+          isValidApkPart(incoming()) &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          isAdmin() &&
+          get(/databases/$(database)/documents/apkFiles/$(apkId)).data.authorUid == request.auth.uid;
+
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(apkId) && isValidId(partId) && isAdmin();
+      }
     }
 
     // --- Collection: feedback (Authenticated user reports & admin triage) ---

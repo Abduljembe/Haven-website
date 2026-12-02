@@ -10,6 +10,7 @@ import {
   orderBy,
   query,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FeatureShowcase } from './components/FeatureShowcase';
@@ -165,11 +166,28 @@ function HavenPortal() {
 
     try {
       if (release.apkSource === 'uploaded' && release.apkFileId) {
-        const idToken = await user.getIdToken();
-        await fetch(`/api/apks/${encodeURIComponent(release.apkFileId)}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
+        if (release.apkFileId.startsWith('apk_')) {
+          const manifestRef = doc(db, 'apkFiles', release.apkFileId);
+          const manifestSnap = await getDoc(manifestRef);
+          if (manifestSnap.exists()) {
+            const totalParts = Number(manifestSnap.data().totalParts ?? 0);
+            for (let start = 0; start < totalParts; start += 400) {
+              const batch = writeBatch(db);
+              const end = Math.min(totalParts, start + 400);
+              for (let i = start; i < end; i++) {
+                batch.delete(doc(db, 'apkFiles', release.apkFileId, 'parts', `part_${i}`));
+              }
+              await batch.commit();
+            }
+            await deleteDoc(manifestRef);
+          }
+        } else {
+          const idToken = await user.getIdToken();
+          await fetch(`/api/apks/${encodeURIComponent(release.apkFileId)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+        }
       }
 
       await deleteDoc(doc(db, 'releases', release.id));

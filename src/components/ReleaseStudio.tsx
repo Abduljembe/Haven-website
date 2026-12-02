@@ -4,9 +4,11 @@ import { signInWithPopup, signOut } from 'firebase/auth';
 import type { User } from 'firebase/auth';
 import {
   addDoc,
+  Bytes,
   collection,
   doc,
   serverTimestamp,
+  setDoc,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -71,7 +73,7 @@ export function ReleaseStudio({
   const [minAndroid, setMinAndroid] = useState('Android 10+');
   const [isLatest, setIsLatest] = useState(true);
 
-  const [apkSource, setApkSource] = useState<ApkSource>('external');
+  const [apkSource, setApkSource] = useState<ApkSource>('uploaded');
   const [uploadedApk, setUploadedApk] = useState<UploadResult | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadingApk, setUploadingApk] = useState(false);
@@ -96,6 +98,8 @@ export function ReleaseStudio({
   // Sync editing release into form
   useEffect(() => {
     if (editingRelease) {
+      setFormError(null);
+      setFormSuccess(null);
       setVersion(editingRelease.version);
       setBuildNumber(String(editingRelease.buildNumber));
       setChannel(editingRelease.channel);
@@ -106,13 +110,20 @@ export function ReleaseStudio({
       setIsLatest(editingRelease.isLatest);
       setApkSource(editingRelease.apkSource);
       if (editingRelease.apkSource === 'uploaded') {
-        setUploadedApk({
-          fileId: editingRelease.apkFileId,
-          fileName: editingRelease.apkFileName,
-          sizeBytes: editingRelease.apkSizeBytes,
-          sha256: editingRelease.sha256,
-          downloadUrl: editingRelease.apkDownloadUrl,
-        });
+        if (editingRelease.apkFileId.startsWith('apk_')) {
+          setUploadedApk({
+            fileId: editingRelease.apkFileId,
+            fileName: editingRelease.apkFileName,
+            sizeBytes: editingRelease.apkSizeBytes,
+            sha256: editingRelease.sha256,
+            downloadUrl: editingRelease.apkDownloadUrl,
+          });
+        } else {
+          setUploadedApk(null);
+          setFormError(
+            'This release used an older temporary server upload. Re-select your .apk file below and save once so it is stored permanently and never expires.',
+          );
+        }
       } else {
         setExternalUrl(editingRelease.apkDownloadUrl);
         setExternalFileName(editingRelease.apkFileName);
@@ -123,8 +134,6 @@ export function ReleaseStudio({
         );
         setExternalSha256(editingRelease.sha256);
       }
-      setFormError(null);
-      setFormSuccess(null);
       studioRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [editingRelease]);
@@ -147,7 +156,7 @@ export function ReleaseStudio({
     setChangelogText('');
     setMinAndroid('Android 10+');
     setIsLatest(true);
-    setApkSource('external');
+    setApkSource('uploaded');
     setUploadedApk(null);
     setUploadProgress(null);
     setExternalUrl('');
@@ -185,79 +194,97 @@ export function ReleaseStudio({
       return;
     }
 
+    if (file.size > 500 * 1024 * 1024) {
+      setFormError('APK file exceeds the 500 MB upload limit.');
+      return;
+    }
+
     setUploadingApk(true);
     setUploadProgress(0);
 
     try {
-      const idToken = await user.getIdToken(true);
-      const CHUNK_SIZE = 1024 * 1024; // 1 MB chunks for reliable proxy & Cloud Run delivery
-      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-      const uploadId = `apk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const arrayBuffer = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', arrayBuffer);
+      const sha256 = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
 
-      let finalResult: UploadResult | null = null;
+      const cleanBase = file.name
+        .replace(/\.apk$/i, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      const cleanFileName = `${(cleanBase || 'haven-app').slice(0, 80)}.apk`;
 
-      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-        const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
-        const chunkBlob = file.slice(start, end);
+      const CHUNK_SIZE = 500 * 1024; // 500 KB raw Bytes per Firestore document (safe under 1 MiB wire & doc limit)
+      const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const apkFileId = `apk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-        const formData = new FormData();
-        formData.append('uploadId', uploadId);
-        formData.append('chunkIndex', String(chunkIndex));
-        formData.append('totalChunks', String(totalChunks));
-        formData.append('originalName', file.name);
-        formData.append('chunk', chunkBlob, file.name);
+      // Create manifest document first (required by Master Gate security rule)
+      try {
+        await setDoc(doc(db, 'apkFiles', apkFileId), {
+          fileName: cleanFileName,
+          sizeBytes: file.size,
+          totalParts,
+          sha256,
+          authorUid: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `apkFiles/${apkFileId}`);
+      }
 
-        const response = await new Promise<UploadResult & { received?: number }>(
-          (resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', '/api/apks/upload-chunk');
-            xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+      const UPLOAD_CONCURRENCY = 3;
+      let completedParts = 0;
 
-            xhr.upload.onprogress = (event) => {
-              if (event.lengthComputable) {
-                const uploadedSoFar = start + event.loaded;
-                setUploadProgress(Math.min(99, Math.round((uploadedSoFar / file.size) * 100)));
-              }
-            };
-
-            xhr.onload = () => {
-              try {
-                const parsed = JSON.parse(xhr.responseText) as UploadResult & {
-                  received?: number;
-                  error?: string;
-                };
-                if (xhr.status >= 200 && xhr.status < 300) {
-                  resolve(parsed);
-                } else {
-                  reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
-                }
-              } catch {
-                reject(
-                  new Error(
-                    `Upload failed (HTTP ${xhr.status}). Please refresh the page and try again.`,
-                  ),
-                );
-              }
-            };
-
-            xhr.onerror = () =>
-              reject(new Error('Network error while uploading APK. Check your connection and retry.'));
-            xhr.send(formData);
-          },
-        );
-
-        if (chunkIndex === totalChunks - 1) {
-          finalResult = response;
+      const writePartWithRetry = async (partIndex: number, slice: Uint8Array): Promise<void> => {
+        const partPath = `apkFiles/${apkFileId}/parts/part_${partIndex}`;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await setDoc(doc(db, 'apkFiles', apkFileId, 'parts', `part_${partIndex}`), {
+              index: partIndex,
+              data: Bytes.fromUint8Array(slice),
+              authorUid: user.uid,
+              createdAt: serverTimestamp(),
+            });
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes('permission') || attempt === 3) {
+              handleFirestoreError(err, OperationType.CREATE, partPath);
+            }
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+          }
         }
+      };
+
+      for (let startIdx = 0; startIdx < totalParts; startIdx += UPLOAD_CONCURRENCY) {
+        const endIdx = Math.min(totalParts, startIdx + UPLOAD_CONCURRENCY);
+        const batchIndices: number[] = [];
+        for (let i = startIdx; i < endIdx; i++) {
+          batchIndices.push(i);
+        }
+
+        await Promise.all(
+          batchIndices.map(async (partIndex) => {
+            const byteStart = partIndex * CHUNK_SIZE;
+            const byteEnd = Math.min(file.size, byteStart + CHUNK_SIZE);
+            const slice = new Uint8Array(arrayBuffer, byteStart, byteEnd - byteStart);
+
+            await writePartWithRetry(partIndex, slice);
+
+            completedParts += 1;
+            setUploadProgress(Math.min(100, Math.round((completedParts / totalParts) * 100)));
+          }),
+        );
       }
 
-      if (!finalResult || !finalResult.downloadUrl) {
-        throw new Error('Server did not return a download link for the APK.');
-      }
-
-      setUploadProgress(100);
-      setUploadedApk(finalResult);
+      setUploadedApk({
+        fileId: apkFileId,
+        fileName: cleanFileName,
+        sizeBytes: file.size,
+        sha256,
+        downloadUrl: `firestore://apkFiles/${apkFileId}`,
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to upload APK file.';
       setFormError(msg);
@@ -361,7 +388,11 @@ export function ReleaseStudio({
 
       if (isLatest) {
         for (const existingRel of releases) {
-          if (existingRel.isLatest && existingRel.id !== editingRelease?.id) {
+          if (
+            existingRel.isLatest &&
+            existingRel.authorUid &&
+            existingRel.id !== editingRelease?.id
+          ) {
             batch.update(doc(db, 'releases', existingRel.id), {
               isLatest: false,
               updatedAt: serverTimestamp(),
@@ -370,7 +401,7 @@ export function ReleaseStudio({
         }
       }
 
-      if (editingRelease) {
+      if (editingRelease && editingRelease.authorUid) {
         const ref = doc(db, 'releases', editingRelease.id);
         batch.update(ref, {
           version: trimmedVersion,
@@ -592,18 +623,6 @@ export function ReleaseStudio({
                 <div className="flex items-center gap-1 p-1 bg-[#07090F] border border-white/10 rounded-lg">
                   <button
                     type="button"
-                    onClick={() => setApkSource('external')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                      apkSource === 'external'
-                        ? 'bg-sky-400 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Permanent APK link (Recommended)</span>
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => setApkSource('uploaded')}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       apkSource === 'uploaded'
@@ -612,7 +631,19 @@ export function ReleaseStudio({
                     }`}
                   >
                     <UploadCloud className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Temporary server upload</span>
+                    <span>Upload .apk file</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setApkSource('external')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      apkSource === 'external'
+                        ? 'bg-sky-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>External APK link</span>
                   </button>
                 </div>
               </div>
@@ -631,20 +662,19 @@ export function ReleaseStudio({
                             <p className="text-sm font-medium text-white truncate">
                               {uploadedApk.fileName}
                             </p>
-                            <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
-                              {formatBytes(uploadedApk.sizeBytes)} · SHA-256:{' '}
+                            <p className="mt-1 text-xs text-emerald-300 font-mono tabular-nums">
+                              Permanent storage (never expires) · {formatBytes(uploadedApk.sizeBytes)} · SHA-256:{' '}
                               {uploadedApk.sha256.slice(0, 16)}...
                             </p>
                           </>
                         ) : (
                           <>
                             <p className="text-sm font-medium text-slate-200">
-                              Select your compiled Haven .apk file (up to 500 MB)
+                              Select your Haven .apk file to upload permanently
                             </p>
-                            <p className="mt-1 text-xs text-amber-200/80 leading-relaxed">
-                              Temporary server storage resets when the container restarts and does
-                              not transfer to the Shared App URL. For public sharing, use Permanent
-                              APK link.
+                            <p className="mt-1 text-xs text-slate-400 leading-relaxed">
+                              Stored permanently in your Haven Firebase database (never expires) so
+                              visitors can download it directly on both the preview and Shared App URL.
                             </p>
                           </>
                         )}
