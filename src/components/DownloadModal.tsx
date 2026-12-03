@@ -4,7 +4,7 @@ import { Bytes, doc, getDoc } from 'firebase/firestore';
 import { Check, CheckCircle2, Copy, Download, ExternalLink, Loader2, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { db } from '../lib/firebase';
 import type { HavenRelease } from '../types/haven';
-import { formatBytes, formatChannelLabel } from '../types/haven';
+import { formatBytes, formatChannelLabel, formatVersionTag, normalizeExternalDownloadUrl } from '../types/haven';
 
 interface DownloadModalProps {
   release: HavenRelease;
@@ -13,22 +13,6 @@ interface DownloadModalProps {
 }
 
 const FIRESTORE_FETCH_BATCH = 6;
-
-function normalizeExternalDownloadUrl(rawUrl: string): string {
-  const url = rawUrl.trim();
-  const driveFileMatch = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/.exec(url);
-  if (driveFileMatch) {
-    return `https://drive.usercontent.google.com/download?id=${driveFileMatch[1]}&export=download&confirm=t`;
-  }
-  const driveIdMatch = /drive\.google\.com\/(?:open|uc)\?.*[?&]?id=([a-zA-Z0-9_-]+)/.exec(url);
-  if (driveIdMatch) {
-    return `https://drive.usercontent.google.com/download?id=${driveIdMatch[1]}&export=download&confirm=t`;
-  }
-  if (url.includes('dropbox.com/') && url.includes('dl=0')) {
-    return url.replace('dl=0', 'dl=1');
-  }
-  return url;
-}
 
 export function DownloadModal({ release, isOpen, onClose }: DownloadModalProps) {
   const [downloading, setDownloading] = useState(false);
@@ -82,15 +66,80 @@ export function DownloadModal({ release, isOpen, onClose }: DownloadModalProps) 
 
     if (release.apkSource === 'external') {
       const targetUrl = normalizeExternalDownloadUrl(release.apkDownloadUrl);
-      const link = document.createElement('a');
-      link.href = targetUrl;
-      link.download = release.apkFileName;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setDownloadedDone(true);
+      setDownloading(true);
+      setProgress(0);
+      try {
+        const response = await fetch(targetUrl);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html')) {
+          throw new Error('Link returned a webpage instead of the APK binary.');
+        }
+
+        const headerLength = Number(response.headers.get('content-length') || '0');
+        const totalBytes = headerLength > 0 ? headerLength : release.apkSizeBytes;
+
+        if (!response.body) {
+          const blob = await response.blob();
+          const apkBlob = new Blob([blob], { type: 'application/vnd.android.package-archive' });
+          const objectUrl = URL.createObjectURL(apkBlob);
+          const link = document.createElement('a');
+          link.href = objectUrl;
+          link.download = release.apkFileName || `haven-${release.version}.apk`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+          setProgress(100);
+          setDownloadedDone(true);
+          return;
+        }
+
+        const reader = response.body.getReader();
+        const chunks: BlobPart[] = [];
+        let received = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            const copy = new Uint8Array(value);
+            chunks.push(copy.buffer);
+            received += copy.byteLength;
+            if (totalBytes > 0) {
+              setProgress(Math.min(99, Math.round((received / totalBytes) * 100)));
+            }
+          }
+        }
+
+        const apkBlob = new Blob(chunks, { type: 'application/vnd.android.package-archive' });
+        const objectUrl = URL.createObjectURL(apkBlob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = release.apkFileName || `haven-${release.version}.apk`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+        setProgress(100);
+        setDownloadedDone(true);
+      } catch {
+        // Fallback to browser native download if host restricts CORS
+        const link = document.createElement('a');
+        link.href = targetUrl;
+        link.download = release.apkFileName;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setProgress(null);
+        setDownloadedDone(true);
+      } finally {
+        setDownloading(false);
+      }
       return;
     }
 
@@ -203,7 +252,7 @@ export function DownloadModal({ release, isOpen, onClose }: DownloadModalProps) 
                 id="haven-download-title"
                 className="text-xl font-bold tracking-tight text-white truncate"
               >
-                Download Haven v{release.version}
+                Download Haven {formatVersionTag(release.version)}
               </h2>
             </div>
           </div>

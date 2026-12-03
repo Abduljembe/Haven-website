@@ -1,6 +1,6 @@
 import { ArrowDownRight, Download } from 'lucide-react';
 import type { HavenRelease } from '../types/haven';
-import { formatBytes, formatChannelLabel } from '../types/haven';
+import { formatBytes, formatChannelLabel, formatVersionTag } from '../types/haven';
 import { ApkDownloadButton } from './ApkDownloadButton';
 
 interface HeroSectionProps {
@@ -48,7 +48,7 @@ export function HeroSection({ latestRelease, loading }: HeroSectionProps) {
               {latestRelease ? (
                 <ApkDownloadButton
                   release={latestRelease}
-                  label={`Download Haven v${latestRelease.version}`}
+                  label={`Download Haven ${formatVersionTag(latestRelease.version)}`}
                   className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300"
                 />
               ) : (
@@ -73,7 +73,7 @@ export function HeroSection({ latestRelease, loading }: HeroSectionProps) {
             <div className="mt-8 pt-6 border-t border-white/10 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs md:text-sm text-slate-400 font-mono tabular-nums">
               {latestRelease ? (
                 <>
-                  <span className="text-slate-200">v{latestRelease.version}</span>
+                  <span className="text-slate-200">{formatVersionTag(latestRelease.version)}</span>
                   <span aria-hidden="true" className="text-slate-600">
                     ·
                   </span>

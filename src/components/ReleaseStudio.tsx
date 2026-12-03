@@ -48,6 +48,28 @@ interface UploadResult {
   downloadUrl: string;
 }
 
+function withWriteTimeout<T>(promise: Promise<T>, ms = 15000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          'Database write timed out (likely due to the daily free-tier Firestore write quota being reached). Reload the page and try again after the daily quota reset.',
+        ),
+      );
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function ReleaseStudio({
   user,
   authLoading,
@@ -109,6 +131,14 @@ export function ReleaseStudio({
       setMinAndroid(editingRelease.minAndroid);
       setIsLatest(editingRelease.isLatest);
       setApkSource(editingRelease.apkSource);
+      setExternalFileName(editingRelease.apkFileName || 'haven-app.apk');
+      setExternalSizeMb(
+        editingRelease.apkSizeBytes > 0
+          ? (editingRelease.apkSizeBytes / (1024 * 1024)).toFixed(1)
+          : '',
+      );
+      setExternalSha256(editingRelease.sha256 || '');
+
       if (editingRelease.apkSource === 'uploaded') {
         if (editingRelease.apkFileId.startsWith('apk_')) {
           setUploadedApk({
@@ -121,18 +151,11 @@ export function ReleaseStudio({
         } else {
           setUploadedApk(null);
           setFormError(
-            'This release used an older temporary server upload. Re-select your .apk file below and save once so it is stored permanently and never expires.',
+            'This release used an older temporary server upload. Switch to External APK link (Google Drive / GitHub Releases) or upload a small .apk under 5 MB.',
           );
         }
       } else {
         setExternalUrl(editingRelease.apkDownloadUrl);
-        setExternalFileName(editingRelease.apkFileName);
-        setExternalSizeMb(
-          editingRelease.apkSizeBytes > 0
-            ? (editingRelease.apkSizeBytes / (1024 * 1024)).toFixed(1)
-            : '',
-        );
-        setExternalSha256(editingRelease.sha256);
       }
       studioRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
@@ -194,8 +217,11 @@ export function ReleaseStudio({
       return;
     }
 
-    if (file.size > 500 * 1024 * 1024) {
-      setFormError('APK file exceeds the 500 MB upload limit.');
+    const MAX_FIRESTORE_APK_BYTES = 5 * 1024 * 1024; // 5 MB safe limit for Spark free-tier daily write quota
+    if (file.size > MAX_FIRESTORE_APK_BYTES) {
+      setFormError(
+        `This APK is ${formatBytes(file.size)}, which is too large for the free-tier database (max 5 MB per direct upload to stay within daily write limits). Switch to "External APK link" above and paste a Google Drive ("Anyone with the link") or public GitHub Releases URL — it never expires and won't hit quota limits.`,
+      );
       return;
     }
 
@@ -215,7 +241,7 @@ export function ReleaseStudio({
         .replace(/^-+|-+$/g, '');
       const cleanFileName = `${(cleanBase || 'haven-app').slice(0, 80)}.apk`;
 
-      const CHUNK_SIZE = 500 * 1024; // 500 KB raw Bytes per Firestore document (safe under 1 MiB wire & doc limit)
+      const CHUNK_SIZE = 500 * 1024; // 500 KB raw Bytes per Firestore document (safe under 1 MiB limit)
       const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
       const apkFileId = `apk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -233,12 +259,24 @@ export function ReleaseStudio({
         handleFirestoreError(err, OperationType.CREATE, `apkFiles/${apkFileId}`);
       }
 
-      const UPLOAD_CONCURRENCY = 3;
+      const UPLOAD_CONCURRENCY = 2;
       let completedParts = 0;
+      let aborted = false;
+
+      const isNonRetryableFirestoreError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        return (
+          msg.includes('permission') ||
+          msg.includes('resource-exhausted') ||
+          msg.includes('quota')
+        );
+      };
 
       const writePartWithRetry = async (partIndex: number, slice: Uint8Array): Promise<void> => {
+        if (aborted) return;
         const partPath = `apkFiles/${apkFileId}/parts/part_${partIndex}`;
-        for (let attempt = 1; attempt <= 3; attempt++) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          if (aborted) return;
           try {
             await setDoc(doc(db, 'apkFiles', apkFileId, 'parts', `part_${partIndex}`), {
               index: partIndex,
@@ -248,8 +286,8 @@ export function ReleaseStudio({
             });
             return;
           } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (msg.includes('permission') || attempt === 3) {
+            if (isNonRetryableFirestoreError(err) || attempt === 2) {
+              aborted = true;
               handleFirestoreError(err, OperationType.CREATE, partPath);
             }
             await new Promise((r) => setTimeout(r, 400 * attempt));
@@ -257,7 +295,7 @@ export function ReleaseStudio({
         }
       };
 
-      for (let startIdx = 0; startIdx < totalParts; startIdx += UPLOAD_CONCURRENCY) {
+      for (let startIdx = 0; startIdx < totalParts && !aborted; startIdx += UPLOAD_CONCURRENCY) {
         const endIdx = Math.min(totalParts, startIdx + UPLOAD_CONCURRENCY);
         const batchIndices: number[] = [];
         for (let i = startIdx; i < endIdx; i++) {
@@ -266,6 +304,7 @@ export function ReleaseStudio({
 
         await Promise.all(
           batchIndices.map(async (partIndex) => {
+            if (aborted) return;
             const byteStart = partIndex * CHUNK_SIZE;
             const byteEnd = Math.min(file.size, byteStart + CHUNK_SIZE);
             const slice = new Uint8Array(arrayBuffer, byteStart, byteEnd - byteStart);
@@ -286,7 +325,17 @@ export function ReleaseStudio({
         downloadUrl: `firestore://apkFiles/${apkFileId}`,
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to upload APK file.';
+      let msg = error instanceof Error ? error.message : 'Failed to upload APK file.';
+      try {
+        const parsed = JSON.parse(msg) as { error?: string };
+        if (parsed?.error) msg = parsed.error;
+      } catch {
+        // Not JSON
+      }
+      if (msg.toLowerCase().includes('resource-exhausted') || msg.toLowerCase().includes('quota')) {
+        msg =
+          'Daily database write quota exceeded. Free-tier write limits reset tomorrow. For large APKs (like 76 MB), use "External APK link" with Google Drive or public GitHub Releases so it never expires or hits quota.';
+      }
       setFormError(msg);
     } finally {
       setUploadingApk(false);
@@ -355,6 +404,21 @@ export function ReleaseStudio({
       finalSha256 = uploadedApk.sha256.slice(0, 128);
     } else {
       let cleanUrl = externalUrl.trim();
+      try {
+        const parsed = new URL(cleanUrl);
+        if (
+          (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
+          parsed.pathname === '/url'
+        ) {
+          const target = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+          if (target && /^https?:\/\//i.test(target)) {
+            cleanUrl = target.trim();
+          }
+        }
+      } catch {
+        // Keep original string
+      }
+
       const driveFileMatch = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/.exec(cleanUrl);
       if (driveFileMatch) {
         cleanUrl = `https://drive.usercontent.google.com/download?id=${driveFileMatch[1]}&export=download&confirm=t`;
@@ -420,7 +484,7 @@ export function ReleaseStudio({
           isLatest,
           updatedAt: serverTimestamp(),
         });
-        await batch.commit();
+        await withWriteTimeout(batch.commit());
         setFormSuccess(`Updated Haven v${trimmedVersion} successfully.`);
         onCancelEdit();
       } else {
@@ -445,17 +509,27 @@ export function ReleaseStudio({
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        await batch.commit();
+        await withWriteTimeout(batch.commit());
         setFormSuccess(`Published Haven v${trimmedVersion} to the download hub.`);
       }
 
       resetReleaseForm();
     } catch (error) {
-      handleFirestoreError(
-        error,
-        editingRelease ? OperationType.UPDATE : OperationType.CREATE,
-        'releases',
-      );
+      const raw = error instanceof Error ? error.message : String(error);
+      if (
+        raw.toLowerCase().includes('resource-exhausted') ||
+        raw.toLowerCase().includes('quota')
+      ) {
+        setFormError(
+          'Daily database write quota exceeded. Free-tier write limits reset tomorrow, so saving changes is paused until the daily reset.',
+        );
+      } else {
+        handleFirestoreError(
+          error,
+          editingRelease ? OperationType.UPDATE : OperationType.CREATE,
+          'releases',
+        );
+      }
     } finally {
       setSubmittingRelease(false);
     }
@@ -475,20 +549,30 @@ export function ReleaseStudio({
 
     setFbSubmitting(true);
     try {
-      await addDoc(collection(db, 'feedback'), {
-        authorUid: user.uid,
-        authorName: (user.displayName || 'Haven User').slice(0, 80),
-        category: fbCategory,
-        releaseVersion: fbVersion.slice(0, 32),
-        message: trimmedMsg,
-        status: 'open',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withWriteTimeout(
+        addDoc(collection(db, 'feedback'), {
+          authorUid: user.uid,
+          authorName: (user.displayName || 'Haven User').slice(0, 80),
+          category: fbCategory,
+          releaseVersion: fbVersion.slice(0, 32),
+          message: trimmedMsg,
+          status: 'open',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
       setFbMessage('');
       setFbSuccess('Feedback submitted to the Haven team.');
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'feedback');
+      const raw = error instanceof Error ? error.message : String(error);
+      if (
+        raw.toLowerCase().includes('resource-exhausted') ||
+        raw.toLowerCase().includes('quota')
+      ) {
+        setFbError('Daily database write quota exceeded. Please try submitting feedback tomorrow.');
+      } else {
+        handleFirestoreError(error, OperationType.CREATE, 'feedback');
+      }
     } finally {
       setFbSubmitting(false);
     }
@@ -496,12 +580,22 @@ export function ReleaseStudio({
 
   const handleStatusChange = async (reportId: string, nextStatus: FeedbackStatus) => {
     try {
-      await updateDoc(doc(db, 'feedback', reportId), {
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
+      await withWriteTimeout(
+        updateDoc(doc(db, 'feedback', reportId), {
+          status: nextStatus,
+          updatedAt: serverTimestamp(),
+        }),
+      );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `feedback/${reportId}`);
+      const raw = error instanceof Error ? error.message : String(error);
+      if (
+        raw.toLowerCase().includes('resource-exhausted') ||
+        raw.toLowerCase().includes('quota')
+      ) {
+        setFormError('Daily database write quota exceeded. Triage updates will resume tomorrow.');
+      } else {
+        handleFirestoreError(error, OperationType.UPDATE, `feedback/${reportId}`);
+      }
     }
   };
 
@@ -635,7 +729,10 @@ export function ReleaseStudio({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setApkSource('external')}
+                    onClick={() => {
+                      setApkSource('external');
+                      setFormError(null);
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       apkSource === 'external'
                         ? 'bg-sky-400 text-slate-950'
@@ -670,11 +767,13 @@ export function ReleaseStudio({
                         ) : (
                           <>
                             <p className="text-sm font-medium text-slate-200">
-                              Select your Haven .apk file to upload permanently
+                              Select a Haven .apk file (up to 5 MB for direct database hosting)
                             </p>
                             <p className="mt-1 text-xs text-slate-400 leading-relaxed">
-                              Stored permanently in your Haven Firebase database (never expires) so
-                              visitors can download it directly on both the preview and Shared App URL.
+                              For APKs larger than 5 MB, switch to{' '}
+                              <span className="text-slate-200 font-medium">External APK link</span>{' '}
+                              with a Google Drive or public GitHub Releases link so it never expires
+                              and never exceeds daily database write limits.
                             </p>
                           </>
                         )}
@@ -715,19 +814,28 @@ export function ReleaseStudio({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-white/10 bg-[#0B0F19] p-6">
                   <div className="md:col-span-2">
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Direct APK Download URL (GitHub Releases, Google Drive, or Dropbox)
+                      Direct APK Download URL (Google Drive, GitHub Releases, or Dropbox)
                     </label>
                     <input
                       type="url"
                       value={externalUrl}
                       onChange={(e) => setExternalUrl(e.target.value)}
-                      placeholder="https://drive.google.com/file/d/.../view?usp=sharing or https://github.com/.../haven.apk"
+                      placeholder="https://drive.google.com/file/d/.../view?usp=drive_link"
                       className="w-full px-3.5 py-2.5 text-sm bg-[#111726] border border-white/10 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
                     />
-                    <p className="mt-1.5 text-xs text-slate-400">
-                      Google Drive share links (&quot;Anyone with the link&quot;) and Dropbox links
-                      are automatically converted to direct downloads when you save.
-                    </p>
+                    {/drive\.(?:google|usercontent\.google)\.com\/.*(?:\/d\/|id=)/.test(
+                      externalUrl,
+                    ) ? (
+                      <p className="mt-1.5 text-xs text-emerald-300">
+                        Google Drive link detected — no file upload needed here. Visitors will
+                        download the .apk directly when clicking Download Now.
+                      </p>
+                    ) : (
+                      <p className="mt-1.5 text-xs text-slate-400">
+                        Paste your Google Drive share link (&quot;Anyone with the link&quot;) here
+                        — no need to upload the .apk file again.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">

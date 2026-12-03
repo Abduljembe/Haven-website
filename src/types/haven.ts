@@ -64,3 +64,39 @@ export function formatChannelLabel(channel: ReleaseChannel): string {
   if (channel === 'beta') return 'Beta';
   return 'Alpha';
 }
+
+export function formatVersionTag(version: string): string {
+  const cleaned = version.trim().replace(/^v/i, '');
+  return cleaned ? `v${cleaned}` : 'v1.0.0';
+}
+
+export function normalizeExternalDownloadUrl(rawUrl: string): string {
+  let url = rawUrl.trim();
+  try {
+    const parsed = new URL(url);
+    if (
+      (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
+      parsed.pathname === '/url'
+    ) {
+      const target = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+      if (target && /^https?:\/\//i.test(target)) {
+        url = target.trim();
+      }
+    }
+  } catch {
+    // Keep original string if URL parsing fails
+  }
+
+  const driveFileMatch = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/.exec(url);
+  if (driveFileMatch) {
+    return `https://drive.usercontent.google.com/download?id=${driveFileMatch[1]}&export=download&confirm=t`;
+  }
+  const driveIdMatch = /drive\.google\.com\/(?:open|uc)\?.*[?&]?id=([a-zA-Z0-9_-]+)/.exec(url);
+  if (driveIdMatch) {
+    return `https://drive.usercontent.google.com/download?id=${driveIdMatch[1]}&export=download&confirm=t`;
+  }
+  if (url.includes('dropbox.com/') && url.includes('dl=0')) {
+    return url.replace('dl=0', 'dl=1');
+  }
+  return url;
+}

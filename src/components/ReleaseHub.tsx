@@ -9,7 +9,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { HavenRelease, ReleaseChannel } from '../types/haven';
-import { formatBytes, formatChannelLabel, formatReleaseDate } from '../types/haven';
+import {
+  formatBytes,
+  formatChannelLabel,
+  formatReleaseDate,
+  formatVersionTag,
+} from '../types/haven';
 import { ApkDownloadButton } from './ApkDownloadButton';
 
 interface ReleaseHubProps {
@@ -124,7 +129,7 @@ export function ReleaseHub({
                   <span aria-hidden="true" className="text-slate-600">
                     ·
                   </span>
-                  <span className="text-white">v{latestRelease.version}</span>
+                  <span className="text-white">{formatVersionTag(latestRelease.version)}</span>
                   <span aria-hidden="true" className="text-slate-600">
                     ·
                   </span>
@@ -311,7 +316,9 @@ export function ReleaseHub({
                       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 font-mono tabular-nums">
-                            <span className="text-slate-100 font-semibold">v{release.version}</span>
+                            <span className="text-slate-100 font-semibold">
+                              {formatVersionTag(release.version)}
+                            </span>
                             <span aria-hidden="true" className="text-slate-600">
                               ·
                             </span>
